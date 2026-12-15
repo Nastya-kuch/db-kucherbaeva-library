@@ -25,10 +25,12 @@
 ## Как запустить
 
 ```bash
-cp .env.example .env          
-docker compose up -d          
-dbcheck run demo/lab1.sql    
+cp .env.example .env
+docker compose up -d
+dbcheck run demo/lab1.sql
 ```
+
+В `.env` нужно задать пароли: `POSTGRES_PASSWORD`, `APP_READER_PASSWORD` и `APP_WRITER_PASSWORD` (образцы в `.env.example`).
 
 Работа с базой: `docker compose exec db psql -U postgres -d app`. Сценарии выполняются в `psql` командой `\i /demo/lab1.sql`.
 
@@ -79,10 +81,13 @@ erDiagram
         timestamptz due_at
         timestamptz returned_at
         numeric fine
+        timestamptz updated_at
     }
 ```
 
 Связующая таблица `book_authors`: у книги может быть несколько авторов, а у автора несколько книг.
+
+Колонка `loans.updated_at` добавлена в лабе 3. Объекты, которые добавляют лабы 3-5 (представления, функции, журнал `lib.loans_audit`, отзывы `lib.reviews`), лежат в отдельной схеме `lib` и на диаграмме не показаны: в схеме `public` остаются 6 таблиц лаб 1-2.
 
 ## Ограничения
 
@@ -103,9 +108,9 @@ erDiagram
 | --- | --- | --- |
 | 1 | Схема из 6 таблиц, ключи и ограничения, тестовые данные, генерация 1000+ строк, три плохие вставки | `demo/lab1.sql` |
 | 2 | 16 запросов: JOIN (до 4 таблиц), GROUP BY и HAVING, «сироты» через LEFT JOIN, подзапросы (IN, скалярный, NOT EXISTS), INSERT/UPDATE/DELETE в транзакциях с откатом; ★ CTE, ROW_NUMBER, SUM OVER, LAG, рекурсивный CTE | `demo/lab2.sql` |
-| 3 | 2 представления, функции issue_book и return_book, триггер лимита в 5 книг, триггер updated_at, журнал loans_audit; материализованное представление и поиск с фильтрами, журнал в jsonb и состояние на дату | `demo/lab3.sql` |
+| 3 | 2 представления, функции `issue_book` и `return_book`, триггер лимита в 5 книг, триггер `updated_at`, журнал `loans_audit`; ★ материализованное представление и поиск с фильтрами, ★★ журнал в `jsonb` и состояние на дату | `demo/lab3.sql` |
 | 4 | Откат транзакции при ошибке, гонка и её исправление через `FOR UPDATE`, роли `app_reader` и `app_writer` с паролями из `.env`; ★ изоляция (`READ COMMITTED` и `REPEATABLE READ`) и взаимоблокировка, ★★ Row Level Security и резервная копия | `demo/lab4.sql`, `demo/race.sql`, `demo/race_fixed.sql`, `demo/isolation_rc.sql`, `demo/isolation_rr.sql`, `demo/deadlock.sql`, `demo/rls.sql` |
-| 5 | ... | `demo/lab5.sql` |
+| 5 | 100 000 выдач скриптом `generate_series`, индексы под запросы (обычный, составной, на внешних ключах), планы «до / после» через `EXPLAIN ANALYZE`, случай, когда индекс не помогает; ★ частичный и покрывающий индексы, ★★ полнотекстовый поиск (GIN) | `demo/lab5.sql` |
 
 ## Нормализация
 
@@ -146,21 +151,33 @@ erDiagram
 | `copies.book_id` → `books` | RESTRICT | нельзя удалить книгу, у которой есть экземпляры |
 | `loans.copy_id` → `copies` | RESTRICT | история выдач не должна пропадать |
 | `loans.reader_id` → `readers` | RESTRICT | нельзя удалить читателя с историей выдач |
+| `lib.reviews.book_id` → `books` | RESTRICT | нельзя удалить книгу, на которую есть отзывы |
+| `lib.reviews.reader_id` → `readers` | RESTRICT | нельзя удалить читателя, у которого есть отзывы |
 
 Оговорка: `CASCADE` у `book_authors.book_id` сработает, только если у книги нет экземпляров, потому что `copies` удерживает книгу через `RESTRICT`.
 
-## Резервная копия
+## Логика в базе (лаба 3)
 
-    docker compose exec db pg_dump -U postgres -d app -Fc -f /tmp/app.dump
-    docker compose exec db createdb -U postgres app_restore
-    docker compose exec db pg_restore -U postgres -d app_restore /tmp/app.dump
-    docker compose exec db psql -U postgres -d app_restore -c "SELECT count(*) FROM loans"
+Всё, что добавляет лаба 3, лежит в схеме `lib`, чтобы не смешиваться с таблицами лаб 1-2 (скрипты `db/10_views.sql`, `db/11_functions.sql`, `db/12_triggers.sql`).
 
-Число строк в `loans` в `app` и `app_restore` совпадает. Роли в копию не входят: при восстановлении на другом сервере их создаёт `db/21_roles.sql` или `pg_dumpall --roles-only`.
+| Объект | Что делает |
+| --- | --- |
+| `lib.v_loan_card` | карточка выдачи: читатель, книга, экземпляр, статус (на руках, просрочена, возвращена) |
+| `lib.v_reader_load` | сколько книг на руках у читателя и сколько ещё можно взять |
+| `lib.mv_book_report` | отчёт по книгам (материализованное представление, обновляется `REFRESH MATERIALIZED VIEW`) |
+| `lib.book_free_copies(книга)`, `lib.reader_active_loans(читатель)` | функции со значением |
+| `lib.issue_book(читатель, экземпляр, дней)` | бизнес-операция: выдать книгу, возвращает номер выдачи |
+| `lib.return_book(выдача)` | бизнес-операция: принять книгу, штраф 5 за каждый начатый день просрочки |
+| `lib.search_loans(...)` | поиск выдач, любой из трёх фильтров можно не передавать |
+| `lib.loan_state_at(выдача, момент)` | состояние выдачи на заданный момент по журналу |
 
-## Row Level Security
+Триггеры на таблице `loans`:
 
-Роль `app_member` видит в `loans` только выдачи читателя из настройки `app.reader_id` (`db/22_rls.sql`, `demo/rls.sql`). Владелец таблицы и суперпользователь политики не замечают.
+| Триггер | Когда | Что делает |
+| --- | --- | --- |
+| `trg_check_reader_limit` | `BEFORE INSERT OR UPDATE OF reader_id, returned_at` | не даёт держать на руках больше 5 книг, иначе ошибка «У читателя N уже 5 книг на руках» |
+| `trg_set_updated_at` | `BEFORE UPDATE` | ставит в `updated_at` время последнего изменения |
+| `trg_log_loan_change` | `AFTER INSERT OR UPDATE OR DELETE` | пишет в журнал `lib.loans_audit` старую и новую строку (`jsonb`), кто и когда изменил |
 
 ## Гонка
 
@@ -179,8 +196,78 @@ erDiagram
 
 `app_reader` читает только представления `lib.v_loan_card` и `lib.v_reader_load`. `app_writer` не меняет таблицы напрямую, а вызывает бизнес-операции `lib.issue_book` и `lib.return_book`, которые работают с правами владельца (`SECURITY DEFINER`). Пароли ролей хранятся в `.env`, в репозитории только `.env.example`.
 
-<!--
-  Разделы, которые добавляются по ходу курса:
-  лаба 4: «Гонка»;
-  лаба 5: «Производительность» (таблица до / после, когда индекс не помогает, размеры).
--->
+## Row Level Security
+
+Роль `app_member` видит в `loans` только выдачи читателя из настройки `app.reader_id` (`db/22_rls.sql`, `demo/rls.sql`). Владелец таблицы и суперпользователь политики не замечают.
+
+## Резервная копия
+
+Копия делается внутри контейнера утилитой `pg_dump` в сжатом формате (`-Fc`), восстанавливается в чистую базу утилитой `pg_restore`.
+
+1. Число строк в основной базе:
+
+   ```bash
+   docker compose exec -T db psql -U postgres -d app -t -A -c "SELECT count(*) FROM loans"
+   ```
+
+2. Создать копию:
+
+   ```bash
+   docker compose exec -T db pg_dump -U postgres -d app -Fc -f /tmp/app.dump
+   ```
+
+3. Создать чистую базу и восстановить копию:
+
+   ```bash
+   docker compose exec -T db createdb -U postgres app_restore
+   docker compose exec -T db pg_restore -U postgres -d app_restore /tmp/app.dump
+   ```
+
+4. Проверить, что данные на месте, число должно совпасть с шагом 1:
+
+   ```bash
+   docker compose exec -T db psql -U postgres -d app_restore -t -A -c "SELECT count(*) FROM loans"
+   ```
+
+5. Удалить тестовую базу:
+
+   ```bash
+   docker compose exec -T db dropdb -U postgres --force app_restore
+   ```
+
+Файл `/tmp/app.dump` лежит внутри контейнера и пропадёт вместе с ним. Чтобы сохранить копию на компьютере: `docker compose cp db:/tmp/app.dump app.dump` (этот файл в git не добавляется).
+
+Роли в копию не входят, потому что они принадлежат кластеру, а не базе. При восстановлении на другом сервере сначала нужно создать роли (`db/21_roles.sql` или `pg_dumpall --roles-only`).
+
+## Производительность
+
+В главной таблице `loans` 102 010 строк: скрипт `db/30_bigdata.sql` генерирует 100 000 выдач через `generate_series`. Все они возвращённые, чтобы не менять данные лаб 2-4, а на время загрузки триггеры отключены (`session_replication_role = replica`). Индексы создаёт `db/31_indexes.sql`, полнотекстовый поиск `db/32_fulltext.sql`. Время получено командой `EXPLAIN ANALYZE` (`demo/lab5.sql`).
+
+| Запрос | Индекс | До | После |
+| --- | --- | --- | --- |
+| История читателя: `WHERE reader_id = 42` | `loans_reader_id_idx` | Seq Scan, 3.12 мс | Bitmap Heap Scan, 0.16 мс |
+| Выдачи экземпляра за период: `copy_id = 7 AND loaned_at` в диапазоне | составной `loans_copy_loaned_idx (copy_id, loaned_at)` | Seq Scan, 5.04 мс | Bitmap Heap Scan, 0.22 мс |
+| Выдачи за неделю: `loaned_at` в диапазоне | `loans_loaned_at_idx` | Seq Scan, 9.55 мс | Index Scan, 0.16 мс |
+| ★ Просроченные книги на руках | частичный `loans_active_due_idx WHERE returned_at IS NULL` | Seq Scan, 3.40 мс | Index Scan, 0.04 мс |
+| ★ Сумма штрафов читателя | покрывающий `loans_reader_id_idx INCLUDE (fine)` | Seq Scan, X мс (шаг 17) | Index Only Scan, 0.04 мс |
+| ★★ Поиск слова «шедевр» в отзывах | GIN `reviews_body_fts_idx` по `to_tsvector('russian', body)` | Seq Scan, 210.85 мс | Bitmap Heap Scan, 0.55 мс |
+
+Пример плана «до» (выдачи за неделю): база прочитала всю таблицу и отбросила 101 216 строк.
+
+```
+Seq Scan on loans  (cost=0.00..3600.25 rows=801 width=47) (actual time=0.017..9.524 rows=794 loops=1)
+  Filter: ((loaned_at >= (now() - '60 days'::interval)) AND (loaned_at < (now() - '53 days'::interval)))
+  Rows Removed by Filter: 101216
+Execution Time: 9.551 ms
+```
+
+После индекса `loans_loaned_at_idx` тот же запрос выполняет `Index Scan` и читает только 794 нужные строки за 0.16 мс (в 60 раз быстрее).
+
+**Когда индекс не помогает.**
+
+- Индекс по `loaned_at` есть, но запрос `WHERE date_trunc('month', loaned_at) = ...` читает всю таблицу (Seq Scan, 20.27 мс): в B-дереве лежат значения `loaned_at`, а не результат функции, поэтому искать по выражению нельзя. Если переписать условие в диапазон `loaned_at >= ... AND loaned_at < ...`, индекс работает (Index Only Scan, 0.35 мс).
+- `LIKE '%шедевр%'` читает всю таблицу отзывов (Seq Scan, 24.57 мс): слово стоит в середине строки, а индексы ищут по началу значения или по лексемам. Полнотекстовый поиск через GIN находит те же 284 отзыва за 0.55 мс.
+
+**Размеры** (`pg_size_pretty`): таблица `loans` 8400 kB, индексы: `loans_pkey` 2248 kB, `loans_reader_id_idx` 2576 kB, `loans_copy_loaned_idx` 3160 kB, `loans_loaned_at_idx` 2224 kB, `loans_active_due_idx` 16 kB, всего 10224 kB. Индексы вместе занимают больше самой таблицы. Частичный индекс почти не занимает места: в него попадают только книги на руках.
+
+**Цена индексов.** Каждый индекс занимает место и обновляется при каждой вставке, изменении и удалении выдачи, поэтому запись становится медленнее. Индексы на внешних ключах нужны для соединений и для проверки ссылочной целостности.
